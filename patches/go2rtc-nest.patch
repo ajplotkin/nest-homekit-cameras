@@ -44,76 +44,58 @@ index 63d886d..57e2e4d 100644
  
  func defaultArgs() *ffmpeg.Args {
 diff --git a/internal/mjpeg/mjpeg.go b/internal/mjpeg/mjpeg.go
-index e9f973a..338499b 100644
+index 7509e2b..eeb1581 100644
 --- a/internal/mjpeg/mjpeg.go
 +++ b/internal/mjpeg/mjpeg.go
-@@ -83,17 +83,33 @@ func handlerKeyframe(w http.ResponseWriter, r *http.Request) {
- 		return
- 	}
- 
-+	// WriteTo below blocks until a keyframe arrives, and the in-memory OnceBuffer
-+	// sink never errors on client disconnect to unblock it. Reap the consumer when
-+	// the request context ends so a stuck WriteTo can't leak it.
-+	ctx := r.Context()
-+	go func() {
-+		<-ctx.Done()
-+		_ = cons.Stop()
-+		stream.RemoveConsumer(cons)
-+	}()
-+
- 	once := &core.OnceBuffer{} // init and first frame
- 	_, _ = cons.WriteTo(once)
+@@ -120,6 +120,11 @@ func handlerKeyframe(w http.ResponseWriter, r *http.Request) {
  	b = once.Buffer()
  
--	stream.RemoveConsumer(cons)
-+	if ctx.Err() != nil {
-+		b = nil // don't let a partial/raw buffer get cached (cache defer stores non-nil b)
-+		return  // client gone before a keyframe arrived
-+	}
- 
- 	switch cons.CodecName() {
- 	case core.CodecH264, core.CodecH265:
+ 	if len(b) == 0 {
++		// ctx is the timeout context: DeadlineExceeded means no keyframe arrived in time,
++		// while Canceled means the client left, which is not worth logging.
++		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
++			log.Warn().Str("src", query.Get("src")).Msg("[mjpeg] no keyframe before timeout")
++		}
+ 		http.Error(w, "can't get frame", http.StatusInternalServerError)
+ 		return
+ 	}
+@@ -129,6 +134,8 @@ func handlerKeyframe(w http.ResponseWriter, r *http.Request) {
  		ts := time.Now()
  		var err error
  		if b, err = ffmpeg.JPEGWithQuery(b, query); err != nil {
-+			b = nil // don't cache a failed/partial transcode (ffmpeg can return partial stdout + err)
 +			// the 500 body is often swallowed by the client (e.g. curl -sf), so log it
 +			log.Error().Err(err).Str("src", query.Get("src")).Msg("[mjpeg] transcode keyframe")
  			http.Error(w, err.Error(), http.StatusInternalServerError)
  			return
  		}
 diff --git a/internal/mp4/mp4.go b/internal/mp4/mp4.go
-index d0a6d97..83ce635 100644
+index 35fdc78..354d76b 100644
 --- a/internal/mp4/mp4.go
 +++ b/internal/mp4/mp4.go
-@@ -55,10 +55,21 @@ func handlerKeyframe(w http.ResponseWriter, r *http.Request) {
- 		return
- 	}
+@@ -2,6 +2,7 @@ package mp4
  
-+	// See mjpeg.handlerKeyframe: WriteTo blocks until a keyframe arrives and the
-+	// OnceBuffer sink never unblocks it on disconnect. Reap on the request context.
-+	ctx := r.Context()
-+	go func() {
-+		<-ctx.Done()
-+		_ = cons.Stop()
-+		stream.RemoveConsumer(cons)
-+	}()
-+
- 	once := &core.OnceBuffer{} // init and first frame
+ import (
+ 	"context"
++	"errors"
+ 	"io"
+ 	"net/http"
+ 	"net/url"
+@@ -79,6 +80,10 @@ func handlerKeyframe(w http.ResponseWriter, r *http.Request) {
  	_, _ = cons.WriteTo(once)
  
--	stream.RemoveConsumer(cons)
-+	if ctx.Err() != nil {
-+		return // client gone before a keyframe arrived
-+	}
- 
- 	// Apple Safari won't show frame without length
- 	header := w.Header()
+ 	if once.Len() == 0 {
++		// See mjpeg: DeadlineExceeded means no keyframe in time; Canceled means the client left.
++		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
++			log.Warn().Str("src", query.Get("src")).Msg("[mp4] no keyframe before timeout")
++		}
+ 		http.Error(w, "can't get frame", http.StatusInternalServerError)
+ 		return
+ 	}
 diff --git a/internal/streams/preload.go b/internal/streams/preload.go
-index 447b5ac..e7a71aa 100644
+index ed2ebc3..a7c8fd3 100644
 --- a/internal/streams/preload.go
 +++ b/internal/streams/preload.go
-@@ -5,12 +5,13 @@ import (
+@@ -5,6 +5,7 @@ import (
  	"maps"
  	"net/url"
  	"sync"
@@ -121,13 +103,6 @@ index 447b5ac..e7a71aa 100644
  
  	"github.com/AlexxIT/go2rtc/pkg/probe"
  )
- 
- type Preload struct {
--	stream *Stream      // Don't output the stream to JSON to not worry about its secrets.
-+	stream *Stream      // Don't include the stream in JSON to avoid leaking secrets.
- 	Cons   *probe.Probe `json:"consumer"`
- 	Query  string       `json:"query"`
- }
 @@ -18,6 +19,36 @@ type Preload struct {
  var preloads = map[string]*Preload{}
  var preloadsMu sync.Mutex
@@ -165,43 +140,42 @@ index 447b5ac..e7a71aa 100644
  func AddPreload(name, rawQuery string) error {
  	if rawQuery == "" {
  		rawQuery = "video&audio"
-@@ -33,6 +64,13 @@ func AddPreload(name, rawQuery string) error {
- 
- 	if p := preloads[name]; p != nil {
- 		p.stream.RemoveConsumer(p.Cons)
-+		// Delete the entry too, not just its consumer. If the fresh dial below fails we
-+		// return early, and leaving the old entry behind means: the API reports a healthy
-+		// preload whose consumer is gone, AND the retry goroutine we just spawned exits on
-+		// its first wake because `preloads[name] != nil` -- so the background reattach this
-+		// whole mechanism exists for never happens. Reachable via PUT /api/preload on an
-+		// existing name while the camera is off.
-+		delete(preloads, name)
- 	}
- 
- 	stream := Get(name)
-@@ -42,23 +80,119 @@ func AddPreload(name, rawQuery string) error {
+@@ -35,11 +66,34 @@ func AddPreload(name, rawQuery string) error {
  	cons := probe.Create("preload", query)
  
  	if err = stream.AddConsumer(cons); err != nil {
 +		// The source may be temporarily unavailable (e.g. a Nest camera powered off at
 +		// boot returns 400). Retry in the background so the preload attaches when the
-+		// source comes back, instead of staying cold until a restart.
++		// source comes back, instead of staying cold until a restart. If a previous
++		// preload is still registered for this name it stays (see #2812), and no retry
++		// is started because there is nothing to restore.
 +		//
-+		// Single-flight: only one retry goroutine per name, or repeated AddPreload calls
-+		// each add another dialer against the same SDM quota.
-+		if _, busy := preloadRetries[name]; !busy {
++		// Single-flight: one retry goroutine per name, or repeated AddPreload calls each
++		// add another dialer against the same SDM quota. A newer call replaces the
++		// running retry so the retry uses the latest query. That also restarts the
++		// 2-minute wait, so a client re-adding a down preload more often than that keeps
++		// the retry from ever dialling, and a re-add cancels a retry that is mid-dial.
++		// Boot config adds each preload once, so neither happens there.
++		preloadsMu.Lock()
++		cancelRetryLocked(name)
++		if preloads[name] == nil {
 +			stop := make(chan struct{})
 +			preloadRetries[name] = stop
 +			go retryPreload(name, rawQuery, query, stop)
 +		}
++		preloadsMu.Unlock()
  		return err
  	}
  
+ 	// Keep camera I/O outside the global preload lock.
+ 	preloadsMu.Lock()
 +	// Attached directly, so any retry for this name is now redundant. It would exit on
 +	// its own next wake, but cancelling frees it (and its timer) immediately.
 +	cancelRetryLocked(name)
-+
+ 	prev := preloads[name]
  	preloads[name] = &Preload{stream: stream, Cons: cons, Query: rawQuery}
+ 	preloadsMu.Unlock()
+@@ -50,8 +104,83 @@ func AddPreload(name, rawQuery string) error {
  	return nil
  }
  
@@ -277,17 +251,15 @@ index 447b5ac..e7a71aa 100644
 +
  func DelPreload(name string) error {
  	preloadsMu.Lock()
- 	defer preloadsMu.Unlock()
- 
 +	// Cancel an in-flight retry as well as removing any attached preload. A preload that
 +	// has never successfully attached exists ONLY as a retry goroutine, so without this
 +	// DelPreload reported "not found" and left it running -- and it would re-register the
 +	// preload the operator had just deleted as soon as the source came back.
 +	cancelled := cancelRetryLocked(name)
-+
- 	if p := preloads[name]; p != nil {
- 		p.stream.RemoveConsumer(p.Cons)
- 		delete(preloads, name)
+ 	p := preloads[name]
+ 	delete(preloads, name)
+ 	preloadsMu.Unlock()
+@@ -61,6 +190,11 @@ func DelPreload(name string) error {
  		return nil
  	}
  
@@ -301,23 +273,30 @@ index 447b5ac..e7a71aa 100644
  
 diff --git a/internal/streams/preload_cancel_test.go b/internal/streams/preload_cancel_test.go
 new file mode 100644
-index 0000000..04b14f5
+index 0000000..f976115
 --- /dev/null
 +++ b/internal/streams/preload_cancel_test.go
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,123 @@
 +package streams
 +
 +import "testing"
 +
 +// COVERAGE, STATED HONESTLY.
 +//
-+// Only one behaviour of the preload cancel mechanism is pinned by a test here: the
-+// close-once ownership rule. That test is mutation-verified — making cancelRetryLocked
-+// stop deleting the entry makes it panic on a double close.
++// Four behaviours of the preload retry mechanism are pinned by tests here:
++//   - the close-once ownership rule (TestCancelRetryTwiceDoesNotDoubleClose): making
++//     cancelRetryLocked stop deleting the entry makes it panic on a double close;
++//   - DelPreload cancelling a pending retry (TestDelPreloadCancelsPendingRetry): it fails
++//     if DelPreload skips cancelRetryLocked;
++//   - no retry after a failed replace (TestFailedReplaceStartsNoRetry): it fails if a
++//     retry starts while the old preload is still registered;
++//   - one retry per name, replaced by a newer failing call (TestFailingAddPreloadReplacesRetry):
++//     it fails if a second call keeps the old retry instead.
 +//
-+// The other two properties of the mechanism — that a retry cancelled MID-DIAL does not
-+// register (the resurrection guard at preload.go, `preloadRetries[name] == stop`), and
-+// that retryPreload deregisters itself on exit — are verified by review, NOT by test.
++// The remaining properties are verified by review, NOT by test. Among them: that a retry
++// cancelled MID-DIAL does not register (the resurrection guard at preload.go,
++// `preloadRetries[name] == stop`), that retryPreload deregisters itself on exit, and that
++// a direct attach cancels the retry.
 +//
 +// This is deliberate, and worth writing down because the first two attempts got it wrong:
 +//   - Attempt 1 re-implemented the guard inline in the test and asserted on its own copy.
@@ -345,14 +324,90 @@ index 0000000..04b14f5
 +		t.Fatal("second cancel should report nothing to cancel")
 +	}
 +}
++
++// DelPreload must cancel a retry that is still pending for the name, and forget it, so
++// a second DelPreload reports it as not found.
++func TestDelPreloadCancelsPendingRetry(t *testing.T) {
++	stop := make(chan struct{})
++	preloadsMu.Lock()
++	preloadRetries["cam-pending"] = stop
++	preloadsMu.Unlock()
++
++	if err := DelPreload("cam-pending"); err != nil {
++		t.Fatalf("DelPreload of a pending retry: %v", err)
++	}
++	select {
++	case <-stop:
++	default:
++		t.Fatal("DelPreload left the retry goroutine's stop channel open")
++	}
++	if err := DelPreload("cam-pending"); err == nil {
++		t.Fatal("second DelPreload should report not found")
++	}
++}
++
++// A failed replace keeps the registered preload (#2812), so there is nothing for a
++// retry to restore and none may be started.
++func TestFailedReplaceStartsNoRetry(t *testing.T) {
++	resetTestStreams(t)
++	newPreloadTestStream("cam-replace", nil)
++	defer func() { _ = DelPreload("cam-replace") }()
++
++	if err := AddPreload("cam-replace", "video"); err != nil {
++		t.Fatal(err)
++	}
++	if err := AddPreload("cam-replace", "audio"); err == nil {
++		t.Fatal("expected unmatched audio to fail")
++	}
++
++	preloadsMu.Lock()
++	_, busy := preloadRetries["cam-replace"]
++	preloadsMu.Unlock()
++	if busy {
++		t.Fatal("a failed replace started a retry although the old preload is still registered")
++	}
++}
++
++// A second failing AddPreload replaces the running retry, so one retry runs per name and
++// it uses the newest query.
++func TestFailingAddPreloadReplacesRetry(t *testing.T) {
++	resetTestStreams(t)
++	newPreloadTestStream("cam-down", nil)
++	defer func() { _ = DelPreload("cam-down") }()
++
++	if err := AddPreload("cam-down", "audio"); err == nil {
++		t.Fatal("expected unmatched audio to fail")
++	}
++	preloadsMu.Lock()
++	first := preloadRetries["cam-down"]
++	preloadsMu.Unlock()
++	if first == nil {
++		t.Fatal("a failing AddPreload with no preload registered started no retry")
++	}
++
++	if err := AddPreload("cam-down", "audio=opus"); err == nil {
++		t.Fatal("expected unmatched audio to fail")
++	}
++	preloadsMu.Lock()
++	second, n := preloadRetries["cam-down"], len(preloadRetries)
++	preloadsMu.Unlock()
++	if second == nil || second == first || n != 1 {
++		t.Fatalf("want one new retry for the name, got %d entries (replaced: %v)", n, second != first)
++	}
++	select {
++	case <-first:
++	default:
++		t.Fatal("the replaced retry was not cancelled")
++	}
++}
 diff --git a/internal/streams/producer.go b/internal/streams/producer.go
-index 09e2dcc..861cfe1 100644
+index 708a96d..3cbf7fe 100644
 --- a/internal/streams/producer.go
 +++ b/internal/streams/producer.go
-@@ -168,6 +168,17 @@ func (p *Producer) worker(conn core.Producer, workerID int) {
- 		}
+@@ -253,6 +253,17 @@ func (p *Producer) worker(conn core.Producer, workerID int) {
  
- 		log.Warn().Err(err).Str("url", p.url).Caller().Send()
+ 	if err != nil {
+ 		log.Warn().Err(err).Str("url", p.source()).Caller().Send()
 +	} else {
 +		// Patched: a nil return means the producer ended WITHOUT an error -- the remote closed
 +		// the session cleanly, or an internal path called Close(). Only the error branch above
@@ -362,180 +417,47 @@ index 09e2dcc..861cfe1 100644
 +		//
 +		// Observed here 1-3x/day on a Nest source with no accompanying error anywhere, and one
 +		// of those silent swaps re-dialled mid-session, splicing fresh RTP into a still-open
-+		// consumer and costing a real doorbell recording (2026-08-03 04:26 EDT).
-+		log.Debug().Str("url", p.url).Msg("[streams] producer ended without error")
++		// consumer and costing a real doorbell recording (2026-08-03).
++		log.Debug().Str("url", p.source()).Msg("[streams] producer ended without error")
  	}
  
- 	p.reconnect(workerID, 0)
-diff --git a/pkg/core/writebuffer.go b/pkg/core/writebuffer.go
-index 50ad013..41482a0 100644
---- a/pkg/core/writebuffer.go
-+++ b/pkg/core/writebuffer.go
-@@ -13,10 +13,11 @@ import (
- // WriteTo will be locked until Write fails or Close will be called.
- type WriteBuffer struct {
- 	io.Writer
--	err   error
--	mu    sync.Mutex
--	wg    sync.WaitGroup
--	state byte
-+	err    error
-+	mu     sync.Mutex
-+	wg     sync.WaitGroup
-+	state  byte
-+	closed bool
- }
- 
- func NewWriteBuffer(wr io.Writer) *WriteBuffer {
-@@ -47,10 +48,47 @@ func (w *WriteBuffer) WriteTo(wr io.Writer) (n int64, err error) {
- }
- 
- func (w *WriteBuffer) Close() error {
--	if closer, ok := w.Writer.(io.Closer); ok {
-+	// snapshot Writer under the lock; WriteTo/Reset can swap it concurrently
-+	w.mu.Lock()
-+	writer := w.Writer
-+	w.mu.Unlock()
-+
-+	if closer, ok := writer.(io.Closer); ok {
-+		// Mark closed on this path too. Returning early left err nil, so a later Write
-+		// had nothing to reject on -- same hazard as below.
-+		//
-+		// done() is REQUIRED here, not optional. Upstream leaves this path alone, and it
-+		// got away with it because a blocked WriteTo was freed indirectly: the next Write
-+		// hit the now-closed connection, failed, set err and called done(). Setting err
-+		// here removes that escape hatch, because Write() short-circuits on err BEFORE
-+		// touching the writer -- so without this the WriteTo goroutine would block
-+		// forever. Reachable for any consumer whose WriteTo target is an io.Closer, e.g.
-+		// internal/rtmp passing a net.Conn. Not a path this deployment uses, but adding
-+		// err without done() would be strictly worse than not touching this branch.
-+		w.mu.Lock()
-+		w.closed = true
-+		if w.err == nil {
-+			w.err = io.ErrClosedPipe
-+		}
-+		w.done()
-+		w.mu.Unlock()
- 		return closer.Close()
- 	}
- 	w.mu.Lock()
-+	w.closed = true
-+	// Set err, not merely closed. Write() gates on `w.err != nil` and nothing else, so
-+	// before this a write arriving after Close() went straight through to
-+	// w.Writer.Write() -- and on the HTTP path that Writer is net/http's bufio.Writer,
-+	// which is RECYCLED into the server's pool once the handler returns. Writing into a
-+	// pooled buffer now owned by an unrelated request is the cause behind the
-+	// long-running panic reports upstream (#338, #1220, #1261, #1757); this mirrors
-+	// upstream PR #2339 (Color-Kat).
-+	//
-+	// A panic here takes down the go2rtc process, i.e. every camera at once. On this
-+	// deployment that is a whole-stack outage, not one dropped consumer.
-+	if w.err == nil {
-+		w.err = io.ErrClosedPipe
-+	}
- 	w.done()
- 	w.mu.Unlock()
- 	return nil
-@@ -76,7 +114,8 @@ const (
+ 	// Prevent a busy reconnect loop when Start returns immediately.
+diff --git a/pkg/core/writebuffer_test.go b/pkg/core/writebuffer_test.go
+index 85db30b..801220f 100644
+--- a/pkg/core/writebuffer_test.go
++++ b/pkg/core/writebuffer_test.go
+@@ -5,6 +5,7 @@ import (
+ 	"sync/atomic"
+ 	"testing"
+ 	"testing/synctest"
++	"time"
  )
  
- func (w *WriteBuffer) add() {
--	if w.state == none {
-+	// don't Add if Close already ran, or WriteTo would block on a Done that already fired
-+	if w.state == none && !w.closed {
- 		w.state = start
- 		w.wg.Add(1)
+ func TestWriteBufferCloseUnblocksWriteTo(t *testing.T) {
+@@ -117,3 +118,55 @@ func TestWriteBufferCloseBlocksLateWrites(t *testing.T) {
+ 		t.Fatal("Write after Close must return error")
  	}
-diff --git a/pkg/core/writebuffer_test.go b/pkg/core/writebuffer_test.go
-new file mode 100644
-index 0000000..bc9ae3f
---- /dev/null
-+++ b/pkg/core/writebuffer_test.go
-@@ -0,0 +1,143 @@
-+package core
+ }
 +
-+import (
-+	"testing"
-+	"time"
++// closerWriter is an io.Writer that is also an io.Closer, so Close() takes the
++// io.Closer path (the one internal/rtmp reaches by handing WriteTo a net.Conn).
++// It keeps accepting writes after Close, as a connection whose Close hasn't
++// taken effect yet would, and counts them.
++type closerWriter struct{ writes atomic.Int32 }
 +
-+	"github.com/stretchr/testify/require"
-+)
-+
-+// A WriteTo still blocked on a keyframe must unblock on Close, or the consumer leaks.
-+func TestWriteBufferCloseUnblocksWriteTo(t *testing.T) {
-+	wb := NewWriteBuffer(nil)
-+
-+	returned := make(chan struct{})
-+	go func() {
-+		_, _ = wb.WriteTo(&OnceBuffer{}) // no keyframe is ever written
-+		close(returned)
-+	}()
-+
-+	// WriteTo must still be blocked: no keyframe, no Close yet.
-+	select {
-+	case <-returned:
-+		t.Fatal("WriteTo returned before any keyframe or Close")
-+	case <-time.After(50 * time.Millisecond):
-+	}
-+
-+	require.NoError(t, wb.Close())
-+
-+	select {
-+	case <-returned:
-+	case <-time.After(time.Second):
-+		t.Fatal("WriteTo did not unblock after Close - the consumer would leak")
-+	}
-+}
-+
-+// countingWriter records whether it was ever written to. Deliberately NOT an
-+// io.Closer, so Close() takes the same path the HTTP consumer path takes.
-+type countingWriter struct{ writes int }
-+
-+func (c *countingWriter) Write(p []byte) (int, error) {
-+	c.writes++
++func (c *closerWriter) Write(p []byte) (int, error) {
++	c.writes.Add(1)
 +	return len(p), nil
 +}
++func (c *closerWriter) Close() error { return nil }
 +
-+// A Write arriving after Close must be rejected and must NOT reach the underlying
-+// writer. On the HTTP path that writer is net/http's bufio.Writer, which is recycled
-+// into the server pool once the handler returns — writing into it then corrupts an
-+// unrelated request's buffer, which is the panic behind upstream #338/#1220/#1261/#1757.
-+//
-+// Close previously set only `closed`, while Write gates solely on `err`, so this was
-+// reachable. Reverting the err-on-close lines in Close() makes this test fail; the two
-+// tests above pass either way, which is why this one exists.
-+func TestWriteBufferWriteAfterCloseDoesNotReachWriter(t *testing.T) {
-+	cw := &countingWriter{}
-+	wb := NewWriteBuffer(cw)
-+
-+	require.NoError(t, wb.Close())
-+
-+	_, err := wb.Write([]byte("late"))
-+	require.Error(t, err, "Write after Close must return an error")
-+	require.Zero(t, cw.writes, "Write after Close reached the underlying writer")
-+}
-+
-+// closerWriter is an io.Writer that is ALSO an io.Closer, which sends Close() down the
-+// early-return branch — the path internal/rtmp uses by handing WriteTo a net.Conn.
-+type closerWriter struct{ closed bool }
-+
-+func (c *closerWriter) Write(p []byte) (int, error) { return len(p), nil }
-+func (c *closerWriter) Close() error                { c.closed = true; return nil }
-+
-+// A WriteTo blocked on an io.Closer target must still unblock on Close.
-+//
-+// This branch previously returned before calling done(). Upstream gets away with that
-+// because the next Write hits the dead connection, fails, sets err and calls done() --
-+// but once Close sets err itself, Write short-circuits before touching the writer and
-+// that escape hatch disappears, stranding the WriteTo goroutine forever. Removing the
-+// done() from the Closer branch makes this test hang and fail.
++// A WriteTo blocked on an io.Closer target must unblock on Close.
 +func TestWriteBufferCloseUnblocksWriteToOnCloserTarget(t *testing.T) {
 +	wb := NewWriteBuffer(nil)
-+	target := &closerWriter{} // WriteTo swaps this in as w.Writer; Close() then sees a Closer
 +
 +	returned := make(chan struct{})
 +	go func() {
-+		_, _ = wb.WriteTo(target) // no keyframe is ever written
++		_, _ = wb.WriteTo(&closerWriter{}) // no keyframe is ever written
 +		close(returned)
 +	}()
 +
@@ -545,177 +467,41 @@ index 0000000..bc9ae3f
 +	case <-time.After(50 * time.Millisecond):
 +	}
 +
-+	require.NoError(t, wb.Close())
++	_ = wb.Close()
 +
 +	select {
 +	case <-returned:
 +	case <-time.After(time.Second):
-+		t.Fatal("WriteTo did not unblock after Close on an io.Closer target - goroutine leaked")
++		t.Fatal("WriteTo did not unblock after Close on an io.Closer target")
 +	}
 +}
 +
-+// Close before WriteTo registers its wait must not block WriteTo forever.
-+func TestWriteBufferCloseBeforeWriteTo(t *testing.T) {
-+	wb := NewWriteBuffer(nil)
-+	require.NoError(t, wb.Close())
-+
-+	returned := make(chan struct{})
-+	go func() {
-+		_, _ = wb.WriteTo(&OnceBuffer{})
-+		close(returned)
-+	}()
-+
-+	select {
-+	case <-returned:
-+	case <-time.After(time.Second):
-+		t.Fatal("WriteTo blocked after Close-before-WriteTo - the race window leaks the consumer")
-+	}
-+}
-+
-+// closerCountingWriter is an io.Closer that keeps accepting writes after Close, as a
-+// connection whose Close hasn't taken effect yet would, and counts every write.
-+type closerCountingWriter struct{ writes int }
-+
-+func (c *closerCountingWriter) Write(p []byte) (int, error) {
-+	c.writes++
-+	return len(p), nil
-+}
-+func (c *closerCountingWriter) Close() error { return nil }
-+
-+// The io.Closer branch of Close must reject later writes too. Before 2f2e9a7 it
-+// returned without setting err, so a Write after Close went straight to the target.
-+// TestWriteBufferWriteAfterCloseDoesNotReachWriter covers only the other branch.
++// A Write after Close must not reach an io.Closer target either.
 +func TestWriteBufferWriteAfterCloseOnCloserDoesNotReachWriter(t *testing.T) {
-+	cw := &closerCountingWriter{}
-+	wb := NewWriteBuffer(cw) // Close() sees an io.Closer and takes that branch
++	cw := &closerWriter{}
++	wb := NewWriteBuffer(cw)
 +
-+	require.NoError(t, wb.Close())
++	_ = wb.Close()
 +
-+	_, err := wb.Write([]byte("late"))
-+	require.Error(t, err, "Write after Close must return an error")
-+	require.Zero(t, cw.writes, "Write after Close reached the underlying writer")
++	if _, err := wb.Write([]byte("late")); err == nil {
++		t.Fatal("Write after Close must return an error")
++	}
++	if n := cw.writes.Load(); n != 0 {
++		t.Fatalf("Write after Close reached the writer %d time(s)", n)
++	}
 +}
-diff --git a/pkg/h264/h264.go b/pkg/h264/h264.go
-index 1223953..1e36fe0 100644
---- a/pkg/h264/h264.go
-+++ b/pkg/h264/h264.go
-@@ -126,10 +126,23 @@ func GetFmtpLine(avc []byte) string {
- 	s := "packetization-mode=1"
- 
- 	for {
-+		// Bounds guards vs malformed device data: need >=4 for the length prefix,
-+		// >=5 for NALUType (avc[4]), and size within the buffer for the NAL slice.
-+		if len(avc) < 5 {
-+			return s
-+		}
- 		size := 4 + int(binary.BigEndian.Uint32(avc))
-+		// size < 5 guards a huge length that overflows int on 32-bit builds (wraps
-+		// negative, else avc[4:size] would panic); size > len(avc) guards truncation.
-+		if size < 5 || size > len(avc) {
-+			return s
-+		}
- 
- 		switch NALUType(avc) {
- 		case NALUTypeSPS:
-+			if len(avc) < 8 {
-+				return s
-+			}
- 			s += ";profile-level-id=" + hex.EncodeToString(avc[5:8])
- 			s += ";sprop-parameter-sets=" + base64.StdEncoding.EncodeToString(avc[4:size])
- 		case NALUTypePPS:
-diff --git a/pkg/h264/rtp.go b/pkg/h264/rtp.go
-index d093254..a0afa57 100644
---- a/pkg/h264/rtp.go
-+++ b/pkg/h264/rtp.go
-@@ -21,10 +21,67 @@ func RTPDepay(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
- 
- 	buf := make([]byte, 0, 512*1024) // 512K
- 
-+	// A depayloader attaching to a live stream can land in the middle of a
-+	// fragmented NAL unit. codecs.H264Packet appends FU-A fragments without
-+	// checking the start bit, so those orphan fragments are assembled and
-+	// emitted under a synthesized NAL header - a NAL that looks valid (and
-+	// passes IsKeyframe when the fragmented type is 5) but is missing its
-+	// head, including the slice header. Consumers then fail to decode it.
-+	// RFC 6184 §5.8 requires discarding fragments that follow a lost start,
-+	// and pion's own SampleBuilder gates on IsPartitionHead for this reason.
-+	// Wait for a partition head before feeding the depayloader anything.
-+	synced := false
-+
-+	// Track fragmented NAL state after initial sync as well. pion's
-+	// H264Packet appends FU-A payloads without validating the start bit, so
-+	// an interrupted fragmented NAL must not contaminate the next one.
-+	inFragment := false
-+
- 	return func(packet *rtp.Packet) {
-+		if !synced {
-+			if !depack.IsPartitionHead(packet.Payload) {
-+				return
-+			}
-+			synced = true
-+		}
-+
-+		fuaEnd := false
-+
-+		if len(packet.Payload) >= 2 && packet.Payload[0]&0x1F == fuaNALUType {
-+			fuaStart := packet.Payload[1]&0x80 != 0
-+			fuaEnd = packet.Payload[1]&0x40 != 0
-+
-+			switch {
-+			case fuaStart:
-+				// A new FU-A start is authoritative. If the previous fragmented
-+				// NAL never completed, discard both its pion fragment buffer and
-+				// any partially collected access unit before starting fresh.
-+				if inFragment {
-+					buf = buf[:0]
-+				}
-+				depack = &codecs.H264Packet{IsAVC: true}
-+				inFragment = true
-+
-+			case !inFragment:
-+				// Middle/end fragment without a start. This can happen after
-+				// packet loss or when attaching in the middle of a fragmented NAL.
-+				return
-+			}
-+		} else if inFragment {
-+			// A non-FU-A packet cannot complete the fragmented NAL we were
-+			// assembling. Discard the stale fragment/access-unit state.
-+			depack = &codecs.H264Packet{IsAVC: true}
-+			inFragment = false
-+			buf = buf[:0]
-+		}
-+
- 		//log.Printf("[RTP] codec: %s, nalu: %2d, size: %6d, ts: %10d, pt: %2d, ssrc: %d, seq: %d, %v", codec.Name, packet.Payload[0]&0x1F, len(packet.Payload), packet.Timestamp, packet.PayloadType, packet.SSRC, packet.SequenceNumber, packet.Marker)
- 
- 		payload, err := depack.Unmarshal(packet.Payload)
-+
-+		if fuaEnd {
-+			inFragment = false
-+		}
- 		if len(payload) == 0 || err != nil {
- 			return
- 		}
-@@ -89,7 +146,7 @@ func RTPDepay(codec *core.Codec, handler core.HandlerFunc) core.HandlerFunc {
- 
- 		// should not be that huge SPS
- 		if NALUType(payload) == NALUTypeSPS && binary.BigEndian.Uint32(payload) >= PSMaxSize {
--			// some Chinese buggy cameras has single packet with SPS+PPS+IFrame separated by 00 00 00 01
-+			// some Chinese buggy cameras have a single packet with SPS+PPS+IFrame separated by 00 00 00 01
- 			// https://github.com/AlexxIT/WebRTC/issues/391
- 			// https://github.com/AlexxIT/WebRTC/issues/392
- 			payload = annexb.FixAnnexBInAVCC(payload)
 diff --git a/pkg/homekit/helpers.go b/pkg/homekit/helpers.go
-index 625e3ab..13b4d32 100644
+index 687f801..9a4fb87 100644
 --- a/pkg/homekit/helpers.go
 +++ b/pkg/homekit/helpers.go
-@@ -22,7 +22,13 @@ func videoToMedia(codecs []camera.VideoCodecConfiguration) *core.Media {
+@@ -23,7 +23,13 @@ func videoToMedia(codecs []camera.VideoCodecConfiguration) *core.Media {
  		for _, param := range codec.CodecParams {
  			// get best profile and level
- 			profileID := core.Max(param.ProfileID)
+ 			profileID := slices.Max(param.ProfileID)
 +			if int(profileID) >= len(videoProfiles) {
 +				profileID = byte(len(videoProfiles) - 1)
 +			}
- 			level := core.Max(param.Level)
+ 			level := slices.Max(param.Level)
 +			if int(level) >= len(videoLevels) {
 +				level = byte(len(videoLevels) - 1)
 +			}
@@ -723,7 +509,7 @@ index 625e3ab..13b4d32 100644
  			mediaCodec := &core.Codec{
  				Name:      videoCodecs[codec.CodecType],
 diff --git a/pkg/nest/api.go b/pkg/nest/api.go
-index 4e9e4db..228f80a 100644
+index 3adc9cd..228f80a 100644
 --- a/pkg/nest/api.go
 +++ b/pkg/nest/api.go
 @@ -4,6 +4,7 @@ import (
@@ -801,7 +587,7 @@ index 4e9e4db..228f80a 100644
  		"refresh_token": []string{refreshToken},
  	}
  
--	client := &http.Client{Timeout: time.Second * 5000}
+-	client := &http.Client{Timeout: 5 * time.Second}
 -	res, err := client.PostForm("https://www.googleapis.com/oauth2/v4/token", data)
 +	client := &http.Client{Timeout: time.Second * 10}
 +	res, err := client.PostForm(tokenURL, data)
@@ -874,7 +660,7 @@ index 4e9e4db..228f80a 100644
 +	}
 +}
  
--	client := &http.Client{Timeout: time.Second * 5000}
+-	client := &http.Client{Timeout: 5 * time.Second}
 -	res, err := client.Do(req)
 +func (a *API) GetDevices(projectID string) ([]DeviceInfo, error) {
 +	res, err := a.do("GET", sdmURL+projectID+"/devices", nil)
@@ -901,7 +687,7 @@ index 4e9e4db..228f80a 100644
 -
 -		req.Header.Set("Authorization", "Bearer "+a.Token)
 -
--		client := &http.Client{Timeout: time.Second * 5000}
+-		client := &http.Client{Timeout: 5 * time.Second}
 -		res, err := client.Do(req)
 +		// a.do already replaced the token and retried on a 401
 +		res, err := a.do("POST", uri, b)
@@ -1028,7 +814,7 @@ index 4e9e4db..228f80a 100644
 -
 -	req.Header.Set("Authorization", "Bearer "+a.Token)
 -
--	client := &http.Client{Timeout: time.Second * 5000}
+-	client := &http.Client{Timeout: 5 * time.Second}
 -	res, err := client.Do(req)
 +	uri := sdmURL + a.StreamProjectID + "/devices/" + a.StreamDeviceID + ":executeCommand"
 +	res, err := a.do("POST", uri, b)
@@ -1048,7 +834,7 @@ index 4e9e4db..228f80a 100644
 -
 -	req.Header.Set("Authorization", "Bearer "+a.Token)
 -
--	client := &http.Client{Timeout: time.Second * 5000}
+-	client := &http.Client{Timeout: 5 * time.Second}
 -	res, err := client.Do(req)
 +	uri := sdmURL + projectID + "/devices/" + deviceID + ":executeCommand"
 +	res, err := a.do("POST", uri, b)
@@ -1072,7 +858,7 @@ index 4e9e4db..228f80a 100644
 -
 -	req.Header.Set("Authorization", "Bearer "+a.Token)
 -
--	client := &http.Client{Timeout: time.Second * 5000}
+-	client := &http.Client{Timeout: 5 * time.Second}
 -	res, err := client.Do(req)
 +	uri := sdmURL + a.StreamProjectID + "/devices/" + a.StreamDeviceID + ":executeCommand"
 +	res, err := a.do("POST", uri, b)
@@ -1172,10 +958,10 @@ index 4e9e4db..228f80a 100644
 +	}
  }
 diff --git a/pkg/nest/client.go b/pkg/nest/client.go
-index 6a57091..832a56e 100644
+index 52a332e..fc4fa80 100644
 --- a/pkg/nest/client.go
 +++ b/pkg/nest/client.go
-@@ -96,63 +96,79 @@ func (c *WebRTCClient) MarshalJSON() ([]byte, error) {
+@@ -96,67 +96,69 @@ func (c *WebRTCClient) MarshalJSON() ([]byte, error) {
  	return c.conn.MarshalJSON()
  }
  
@@ -1193,17 +979,7 @@ index 6a57091..832a56e 100644
 -			return nil, err
 -		}
 +func rtcConn(nestAPI *API, rawURL, projectID, deviceID string) (*WebRTCClient, error) {
-+	// Fix: use udp4-only to avoid ICE failure on hosts with broken/partial IPv6.
-+	// Stock go2rtc uses webrtc.NewAPI() which passes nil filters, gathering on all
-+	// network types (UDP4/UDP6/TCP4/TCP6). On hosts where IPv6 addresses exist but
-+	// have no working route, pion gathers IPv6 candidates, Google's answer includes
-+	// IPv6 candidates, and every ICE pair fails — no media ever flows.
-+	// The webrtc: filters: YAML config handles this for the server API, but pkg/nest
-+	// bypasses it entirely. See https://github.com/AlexxIT/go2rtc/issues/2311
-+	//
-+	// The proper upstream fix would plumb the parsed webrtc.Filters through to this
-+	// function. This fork hardcodes udp4 as a working reference.
-+	rtcAPI, err := webrtc.NewServerAPI("", "", &webrtc.Filters{Networks: []string{"udp4"}})
++	rtcAPI, err := webrtc.NewAPI()
 +	if err != nil {
 +		return nil, err
 +	}
@@ -1246,6 +1022,7 @@ index 6a57091..832a56e 100644
 -		// 3. Create offer with candidates
 -		offer, err := conn.CreateCompleteOffer(medias)
 -		if err != nil {
+-			_ = conn.Close()
 -			return nil, err
 -		}
 +	offer, err := conn.CreateCompleteOffer(medias)
@@ -1257,6 +1034,8 @@ index 6a57091..832a56e 100644
 -		// 4. Exchange SDP via Hass
 -		answer, err := nestAPI.ExchangeSDP(projectID, deviceID, offer)
 -		if err != nil {
+-			// Close the failed connection before retrying to release ICE resources.
+-			_ = conn.Close()
 -			lastErr = err
 -			if attempt < maxRetries-1 {
 -				time.Sleep(retryDelay)
@@ -1282,6 +1061,7 @@ index 6a57091..832a56e 100644
  
 -		// 5. Set answer with remote medias
 -		if err = conn.SetAnswer(answer); err != nil {
+-			_ = conn.Close()
 -			return nil, err
 -		}
 +	if err = conn.SetAnswer(answer); err != nil {
@@ -1303,15 +1083,7 @@ index 6a57091..832a56e 100644
  }
  
  func rtspConn(nestAPI *API, rawURL, projectID, deviceID string) (*RTSPClient, error) {
-@@ -166,6 +182,7 @@ func rtspConn(nestAPI *API, rawURL, projectID, deviceID string) (*RTSPClient, er
- 		return nil, err
- 	}
- 	if err := rtspClient.Describe(); err != nil {
-+		_ = rtspClient.Close()
- 		return nil, err
- 	}
- 
-@@ -187,8 +204,10 @@ func (c *RTSPClient) Start() error {
+@@ -192,8 +194,10 @@ func (c *RTSPClient) Start() error {
  }
  
  func (c *RTSPClient) Stop() error {
@@ -1324,10 +1096,10 @@ index 6a57091..832a56e 100644
  }
  
 diff --git a/pkg/webrtc/conn.go b/pkg/webrtc/conn.go
-index 924fd55..4b9d444 100644
+index edd6b33..ddf9c42 100644
 --- a/pkg/webrtc/conn.go
 +++ b/pkg/webrtc/conn.go
-@@ -1,17 +1,29 @@
+@@ -1,18 +1,29 @@
  package webrtc
  
  import (
@@ -1337,7 +1109,7 @@ index 924fd55..4b9d444 100644
 +	"errors"
  	"fmt"
  	"strings"
-+	"sync"
+ 	"sync"
 +	"sync/atomic"
  	"time"
  
@@ -1357,14 +1129,13 @@ index 924fd55..4b9d444 100644
  type Conn struct {
  	core.Connection
  	core.Listener
-@@ -22,8 +34,43 @@ type Conn struct {
+@@ -25,9 +36,43 @@ type Conn struct {
+ 	closed   core.Waiter
+ 	rtcpOnce sync.Once
  
- 	offer  string
- 	closed core.Waiter
-+
-+	// tracksMu guards Receivers. OnTrack runs one goroutine per remote track, and each
++	// receiverMu guards Receivers. OnTrack runs one goroutine per remote track, and each
 +	// calls GetTrack, while the streams layer calls GetTrack and Stop from its own.
-+	tracksMu sync.Mutex
+ 	receiverMu sync.Mutex
 +
 +	// recv counts bytes from every track's read loop; MarshalJSON reports it as Recv.
 +	recv atomic.Int64
@@ -1384,11 +1155,12 @@ index 924fd55..4b9d444 100644
 +// packet; NestSpropTimeout is how long it then waits for SPS/PPS. Past either, the Conn
 +// is returned without what's missing, never failed: no video by then is left to the
 +// connect watchdog (30s from Connected) and the producer's reconnect loop, as before
-+// the gate existed. Both waits run under the streams producer's lock, and the stream's
-+// lock waits on that one in stopProducers, mainly while a reconnect dials, so they're
-+// kept short. They also move time from after a consumer attaches to before: an RTSP
-+// client that triggers a cold dial, or sends DESCRIBE during a reconnect, gets its reply
-+// up to NestVideoTimeout+NestSpropTimeout later than before. The session's opening
++// the gate existed. On the first dial (Producer.Dial) both waits run under the streams
++// producer's lock, so they're kept short. A reconnect dials with that lock released, and
++// a consumer that arrives meanwhile is refused at once ("producer reconnecting") rather
++// than waiting for the gate. The waits also move time from after a consumer attaches to
++// before: an RTSP client that triggers a cold dial gets its reply up to
++// NestVideoTimeout+NestSpropTimeout later than before. The session's opening
 +// keyframe has then already passed, so its first decodable frame can also come up to
 +// one PLI interval (2s) later, against the probe time sprop saves the client. Normally
 +// the wait is ICE plus the first packet. NestSpropTimeout leaves room for the PLI
@@ -1401,7 +1173,7 @@ index 924fd55..4b9d444 100644
  func NewConn(pc *webrtc.PeerConnection) *Conn {
  	c := &Conn{
  		Connection: core.Connection{
-@@ -32,8 +79,19 @@ func NewConn(pc *webrtc.PeerConnection) *Conn {
+@@ -36,8 +81,19 @@ func NewConn(pc *webrtc.PeerConnection) *Conn {
  			Transport:  pc,
  		},
  		pc: pc,
@@ -1421,7 +1193,7 @@ index 924fd55..4b9d444 100644
  	pc.OnICECandidate(func(candidate *webrtc.ICECandidate) {
  		// last candidate will be empty
  		if candidate != nil {
-@@ -74,23 +132,86 @@ func NewConn(pc *webrtc.PeerConnection) *Conn {
+@@ -78,23 +134,86 @@ func NewConn(pc *webrtc.PeerConnection) *Conn {
  			return
  		}
  
@@ -1517,7 +1289,7 @@ index 924fd55..4b9d444 100644
  					if err := pc.WriteRTCP(pkts); err != nil {
  						return
  					}
-@@ -98,20 +219,275 @@ func NewConn(pc *webrtc.PeerConnection) *Conn {
+@@ -102,20 +221,275 @@ func NewConn(pc *webrtc.PeerConnection) *Conn {
  			}()
  		}
  
@@ -1666,9 +1438,9 @@ index 924fd55..4b9d444 100644
 +				//
 +				// Close unconditionally: it is idempotent, and harmless if already closing.
 +				if isNestVideoTrack {
-+					if c.pc.SignalingState() != webrtc.SignalingStateClosed {
++					if readErrorIsUnexpected(c.pc) {
 +						zlog.Warn().Int64("conn", connID).Err(err).
-+							Msg("nest: video track read failed, closing transport")
++							Msg(nestReadFailedMsg)
 +					}
 +					_ = c.Close()
 +				}
@@ -1794,7 +1566,7 @@ index 924fd55..4b9d444 100644
  			if len(packet.Payload) == 0 {
  				continue
  			}
-@@ -137,6 +513,19 @@ func NewConn(pc *webrtc.PeerConnection) *Conn {
+@@ -150,6 +524,19 @@ func NewConn(pc *webrtc.PeerConnection) *Conn {
  			for _, sender := range c.Senders {
  				sender.Start()
  			}
@@ -1814,16 +1586,16 @@ index 924fd55..4b9d444 100644
  		case webrtc.PeerConnectionStateDisconnected, webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
  			// disconnect event comes earlier, than failed
  			// but it comes only for success connections
-@@ -147,15 +536,170 @@ func NewConn(pc *webrtc.PeerConnection) *Conn {
+@@ -160,15 +547,140 @@ func NewConn(pc *webrtc.PeerConnection) *Conn {
  	return c
  }
  
 +// nestGetTrack is OnTrack's GetTrack for a Nest Conn. Until WaitNestVideo publishes
 +// the Conn, it may write shared state: it narrows media.Codecs to the transmitted
-+// codec (and runs the #2389 adoption loop). nestMu orders those writes before
-+// publication. A track that first arrives after publication writes neither, because
-+// consumers and /api/streams read both without a lock. It registers under the first
-+// listed codec of the same format (name, clock rate, channels) instead. That differs
++// codec. nestMu orders that write before publication. A track that first arrives after
++// publication does not narrow, because consumers and /api/streams read media.Codecs
++// without a lock. It registers under the first listed codec of the same format (name,
++// clock rate, channels) instead. That differs
 +// from the transmitted codec only when the m-line lists the format more than once,
 +// as Nest's video does with several H264 payload types: a video track that misses
 +// NestVideoTimeout lands here. MatchMedia hands that same first entry to a consumer
@@ -1841,41 +1613,11 @@ index 924fd55..4b9d444 100644
 +		return c.GetTrack(media, codec)
 +	}
 +
-+	// Adopt the transmitted codec into a receiver a consumer is already on, so the
-+	// GetTrack below (Conn.GetTrack, pkg/webrtc/producer.go:8 -- it shadows
-+	// core.Connection.GetTrack) finds it by pointer identity instead of minting a second
-+	// receiver.
-+	//
-+	// getMediaCodec resolves `codec` from the payload type actually being transmitted, but
-+	// media.Codecs is narrowed to that entry only BELOW. A consumer that wired up earlier
-+	// matched the FIRST codec in the answer, which for Nest need not be the transmitted
-+	// one -- so OnTrack ends up feeding a receiver with no consumers while the consumer
-+	// sits on one that never receives. Observed live: receiver A childs=true bytes=0
-+	// profile=<nil> beside receiver B childs=false bytes=3546841 profile=Main. Audio is
-+	// unaffected (single Opus payload type), which is why it is so quiet: ffmpeg keeps
-+	// reading audio so its socket timeout never fires, and frag_keyframe cannot cut a
-+	// fragment without video keyframes.
-+	//
-+	// Deliberately not the reverse (moving senders onto the new receiver): that receiver is
-+	// absent from Producer.receivers, so stopProducers would see no attached senders and
-+	// stop a producer that still has live consumers.
-+	//
-+	// Gated to Nest to bound the blast radius here; the pointer-vs-value mismatch is
-+	// generic to any producer whose answer keeps several codecs on one media.
-+	//
-+	// For Nest this loop can no longer match: before publication no consumer can reach the
-+	// Conn (Dial hasn't returned, and on reconnect p.conn is still the old one), so every
-+	// receiver here belongs to another track's media. It is kept as a guard for #2389 in
-+	// case that ever changes.
-+	c.tracksMu.Lock()
-+	for _, recv := range c.Receivers {
-+		if recv.Media == media && recv.Codec != codec && recv.Codec.Match(codec) {
-+			recv.Codec = codec
-+			break
-+		}
-+	}
-+	c.tracksMu.Unlock()
-+
++	// Before publication no consumer has a receiver on this media, so this creates the
++	// one receiver; narrowing media.Codecs below makes later consumers match it. That,
++	// and the MatchCodec mapping above once published, is what keeps a Nest answer with
++	// several H264 payload types to one receiver (#2389). Conn.GetTrack's adoption of a
++	// compatible codec (#2480) is only a backstop here.
 +	track, err := c.GetTrack(media, codec)
 +	if err != nil {
 +		return nil, err
@@ -1921,9 +1663,9 @@ index 924fd55..4b9d444 100644
 +
  func (c *Conn) MarshalJSON() ([]byte, error) {
 -	return json.Marshal(c.Connection)
-+	c.tracksMu.Lock()
++	c.receiverMu.Lock()
 +	conn := c.Connection
-+	c.tracksMu.Unlock()
++	c.receiverMu.Unlock()
 +	conn.Recv = c.bytesRecv()
 +	return json.Marshal(conn)
 +}
@@ -1986,53 +1728,45 @@ index 924fd55..4b9d444 100644
  func (c *Conn) AddCandidate(candidate string) error {
  	// pion uses only candidate value from json/object candidate struct
  	return c.pc.AddICECandidate(webrtc.ICECandidateInit{Candidate: candidate})
-diff --git a/pkg/core/waiter.go b/pkg/core/waiter.go
-index c61e3be..68d7e31 100644
---- a/pkg/core/waiter.go
-+++ b/pkg/core/waiter.go
-@@ -44,11 +44,22 @@ func (w *Waiter) Done(err error) {
- 	// safe run Done only when have tasks
- 	if w.state > 0 {
- 		w.state--
--		w.WaitGroup.Done()
--	}
- 
--	// block waiter for any operations after last done
--	if w.state == 0 {
-+		// Publish the result BEFORE the WaitGroup.Done() that releases waiters.
-+		// Wait() reads w.err without holding w.mu, and WaitGroup.Done() unblocks it
-+		// immediately, so writing w.err afterwards let a waiter read the previous value
-+		// and report success for a connection that ended with an error. Reproduced under
-+		// -race: Wait() at the `return w.err` line against Done() at the `w.err = err`
-+		// line. Ordering the write first also gives the read a happens-before edge
-+		// through the WaitGroup, so no lock is needed on the Wait() side.
-+		if w.state == 0 {
-+			w.state = -1
-+			w.err = err
-+		}
-+
-+		w.WaitGroup.Done()
-+	} else if w.state == 0 {
-+		// block waiter for any operations after last done
- 		w.state = -1
- 		w.err = err
+@@ -227,3 +739,16 @@ func sanitizeIP6(host string) string {
  	}
+ 	return host
+ }
++
++// nestReadFailedMsg is logged when a Nest video track's read fails on a connection that
++// is still open. A const so the teardown test cannot drift from the real text.
++const nestReadFailedMsg = "nest: video track read failed, closing transport"
++
++// readErrorIsUnexpected reports whether a failed track read on pc is worth a warning.
++// pion's close() sets SignalingStateClosed before it stops the transceivers, so a read
++// that fails during teardown always sees Closed here, and one on a live connection never
++// does. ConnectionState only reaches Closed after the receivers stop, so it would warn on
++// every teardown.
++func readErrorIsUnexpected(pc *webrtc.PeerConnection) bool {
++	return pc.SignalingState() != webrtc.SignalingStateClosed
++}
 diff --git a/pkg/webrtc/teardown_guard_test.go b/pkg/webrtc/teardown_guard_test.go
 new file mode 100644
-index 0000000..eaf0c23
+index 0000000..fc314f1
 --- /dev/null
 +++ b/pkg/webrtc/teardown_guard_test.go
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,84 @@
 +package webrtc
 +
 +import (
++	"bytes"
++	"sync"
 +	"testing"
++	"time"
 +
 +	"github.com/pion/webrtc/v4"
++	"github.com/rs/zerolog"
++	zlog "github.com/rs/zerolog/log"
++	"github.com/stretchr/testify/require"
 +)
 +
-+// The read-error guard in OnTrack warns only when
-+// pc.SignalingState() != webrtc.SignalingStateClosed. That rests on one claim:
++// The read-error guard in OnTrack warns only when readErrorIsUnexpected(pc) is true,
++// i.e. pc.SignalingState() != webrtc.SignalingStateClosed. That rests on one claim:
 +// a live connection never reads Closed, and a closed one always does. If this
 +// fails, the guard either spams warnings on every teardown or hides the zombie.
 +func TestTeardownGuardStateTransition(t *testing.T) {
@@ -2045,7 +1779,7 @@ index 0000000..eaf0c23
 +	if got := pc.SignalingState(); got == webrtc.SignalingStateClosed {
 +		t.Fatalf("live connection reads %v; guard would hide a real zombie", got)
 +	}
-+	if !warnFor(pc) {
++	if !readErrorIsUnexpected(pc) {
 +		t.Fatal("guard would stay quiet on a live connection")
 +	}
 +
@@ -2057,14 +1791,49 @@ index 0000000..eaf0c23
 +	if got := pc.SignalingState(); got != webrtc.SignalingStateClosed {
 +		t.Fatalf("closed connection reads %v, not Closed; guard would warn on teardown", got)
 +	}
-+	if warnFor(pc) {
++	if readErrorIsUnexpected(pc) {
 +		t.Fatal("guard would warn on an ordinary teardown")
 +	}
 +}
 +
-+// warnFor mirrors the exact predicate used in conn.go's read-error path.
-+func warnFor(pc *webrtc.PeerConnection) bool {
-+	return pc.SignalingState() != webrtc.SignalingStateClosed
++// lockedBuffer is a log sink that the read loop and the test can use at the same time.
++type lockedBuffer struct {
++	mu sync.Mutex
++	b  bytes.Buffer
++}
++
++func (l *lockedBuffer) Write(p []byte) (int, error) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	return l.b.Write(p)
++}
++
++func (l *lockedBuffer) String() string {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	return l.b.String()
++}
++
++// An ordinary Close of a live Nest Conn must end its video read loop without the
++// "read failed" warning. Unlike the test above, this goes through OnTrack, so it fails
++// if the guard keys on ConnectionState (Closed is reached only after the read has
++// already failed) or if OnTrack stops consulting the guard at all.
++func TestTeardownOfLiveNestConnIsQuiet(t *testing.T) {
++	buf := &lockedBuffer{}
++	old := zlog.Logger
++	zlog.Logger = zerolog.New(buf)
++	t.Cleanup(func() { zlog.Logger = old })
++
++	conn, _ := dialFakeCamera(t, "nest/webrtc", camOpts{})
++	require.NoError(t, conn.WaitNestVideo())
++	require.Eventually(t, func() bool { return conn.bytesRecv() > 0 }, 3*time.Second, 10*time.Millisecond)
++
++	require.NoError(t, conn.Close())
++	time.Sleep(500 * time.Millisecond)
++	logs := buf.String()
++	require.NotContains(t, logs, nestReadFailedMsg)
++	// Positive control: the sink did see this Conn's OnTrack, so the check above is real.
++	require.Contains(t, logs, "nest: stall watchdog armed")
 +}
 diff --git a/pkg/webrtc/bad_rtp_discard_test.go b/pkg/webrtc/bad_rtp_discard_test.go
 new file mode 100644
@@ -2203,180 +1972,6 @@ index 0000000..0cd0e98
 +	case <-time.After(time.Second):
 +		t.Fatal("Wait blocked after a Done that came first")
 +	}
-+}
-diff --git a/pkg/h264/rtp_test.go b/pkg/h264/rtp_test.go
-new file mode 100644
-index 0000000..ac49869
---- /dev/null
-+++ b/pkg/h264/rtp_test.go
-@@ -0,0 +1,168 @@
-+package h264
-+
-+import (
-+	"testing"
-+
-+	"github.com/AlexxIT/go2rtc/pkg/core"
-+	"github.com/pion/rtp"
-+	"github.com/stretchr/testify/require"
-+)
-+
-+func testDepay() (core.HandlerFunc, *[][]byte) {
-+	got := &[][]byte{}
-+
-+	handler := RTPDepay(
-+		&core.Codec{Name: core.CodecH264},
-+		func(packet *rtp.Packet) {
-+			payload := append([]byte(nil), packet.Payload...)
-+			*got = append(*got, payload)
-+		},
-+	)
-+
-+	return handler, got
-+}
-+
-+func TestRTPDepayRestartsOnNewFUAStart(t *testing.T) {
-+	handler, got := testDepay()
-+
-+	// A complete NAL has already been accumulated in this access unit, but the
-+	// RTP marker is false, so it has not yet been emitted downstream.
-+	handler(&rtp.Packet{
-+		Header: rtp.Header{
-+			SequenceNumber: 100,
-+			Marker:         false,
-+		},
-+		Payload: []byte{0x41, 0x11, 0x22},
-+	})
-+
-+	require.Empty(t, *got)
-+
-+	// Start a fragmented IDR in the same access unit, but never finish it.
-+	handler(&rtp.Packet{
-+		Header: rtp.Header{SequenceNumber: 101},
-+		Payload: []byte{
-+			0x7c,        // FU-A, NRI=3
-+			0x80 | 0x05, // start, IDR
-+			0xaa,
-+		},
-+	})
-+
-+	// A new FU-A start means the previous access unit was abandoned. This must
-+	// discard both the unfinished FU-A and the complete NAL already in buf.
-+	handler(&rtp.Packet{
-+		Header: rtp.Header{SequenceNumber: 102},
-+		Payload: []byte{
-+			0x7c,
-+			0x80 | 0x05,
-+			0xbb,
-+		},
-+	})
-+
-+	// Finish the replacement IDR.
-+	handler(&rtp.Packet{
-+		Header: rtp.Header{
-+			SequenceNumber: 103,
-+			Marker:         true,
-+		},
-+		Payload: []byte{
-+			0x7c,
-+			0x40 | 0x05, // end, IDR
-+			0xcc,
-+		},
-+	})
-+
-+	require.Len(t, *got, 1)
-+
-+	// AVCC: length=3, NAL header=0x65, then only the replacement FU payload.
-+	// The earlier standalone NAL (0x41 0x11 0x22) must not survive.
-+	require.Equal(t,
-+		[]byte{0x00, 0x00, 0x00, 0x03, 0x65, 0xbb, 0xcc},
-+		(*got)[0],
-+	)
-+}
-+
-+func TestRTPDepayDropsOrphanFUAFragmentsAfterSync(t *testing.T) {
-+	handler, got := testDepay()
-+
-+	// Establish normal synchronized operation with a complete P-frame.
-+	handler(&rtp.Packet{
-+		Header: rtp.Header{
-+			SequenceNumber: 100,
-+			Marker:         true,
-+		},
-+		Payload: []byte{0x41, 0x11, 0x22},
-+	})
-+
-+	require.Len(t, *got, 1)
-+
-+	// Middle fragment with no FU-A start.
-+	handler(&rtp.Packet{
-+		Header:  rtp.Header{SequenceNumber: 101},
-+		Payload: []byte{0x7c, 0x05, 0xaa},
-+	})
-+
-+	// End fragment still has no valid start.
-+	handler(&rtp.Packet{
-+		Header: rtp.Header{
-+			SequenceNumber: 102,
-+			Marker:         true,
-+		},
-+		Payload: []byte{0x7c, 0x40 | 0x05, 0xbb},
-+	})
-+
-+	// No corrupt synthetic IDR should have been emitted.
-+	require.Len(t, *got, 1)
-+}
-+
-+func TestRTPDepayAbandonsFragmentOnStandaloneNAL(t *testing.T) {
-+	handler, got := testDepay()
-+
-+	// Begin a fragmented IDR.
-+	handler(&rtp.Packet{
-+		Header:  rtp.Header{SequenceNumber: 100},
-+		Payload: []byte{0x7c, 0x80 | 0x05, 0xaa},
-+	})
-+
-+	// Instead of an FU-A continuation, a standalone P-frame arrives.
-+	// The stale fragmented state must be discarded.
-+	handler(&rtp.Packet{
-+		Header: rtp.Header{
-+			SequenceNumber: 101,
-+			Marker:         true,
-+		},
-+		Payload: []byte{0x41, 0x33, 0x44},
-+	})
-+
-+	require.Len(t, *got, 1)
-+	require.Equal(t,
-+		[]byte{0x00, 0x00, 0x00, 0x03, 0x41, 0x33, 0x44},
-+		(*got)[0],
-+	)
-+}
-+
-+func TestRTPDepayDropsOrphanEndAfterStandaloneNAL(t *testing.T) {
-+	handler, got := testDepay()
-+
-+	handler(&rtp.Packet{
-+		Header:  rtp.Header{SequenceNumber: 100},
-+		Payload: []byte{0x7c, 0x80 | 0x05, 0xaa},
-+	})
-+
-+	handler(&rtp.Packet{
-+		Header: rtp.Header{
-+			SequenceNumber: 101,
-+			Marker:         true,
-+		},
-+		Payload: []byte{0x41, 0x33, 0x44},
-+	})
-+
-+	handler(&rtp.Packet{
-+		Header: rtp.Header{
-+			SequenceNumber: 102,
-+			Marker:         true,
-+		},
-+		Payload: []byte{0x7c, 0x40 | 0x05, 0xbb},
-+	})
-+
-+	require.Len(t, *got, 1)
 +}
 diff --git a/pkg/nest/api_test.go b/pkg/nest/api_test.go
 new file mode 100644
@@ -3095,10 +2690,10 @@ index 0000000..df00580
 +	}
 +}
 diff --git a/pkg/webrtc/client.go b/pkg/webrtc/client.go
-index bc2c4f8..e295cdc 100644
+index bc2c4f8..bcc7afa 100644
 --- a/pkg/webrtc/client.go
 +++ b/pkg/webrtc/client.go
-@@ -62,18 +62,18 @@ func (c *Conn) SetAnswer(answer string) (err error) {
+@@ -62,18 +62,19 @@ func (c *Conn) SetAnswer(answer string) (err error) {
  		Type: webrtc.SDPTypeAnswer,
  		SDP:  fakeFormatsInAnswer(c.pc.LocalDescription().SDP, answer),
  	}
@@ -3112,7 +2707,8 @@ index bc2c4f8..e295cdc 100644
  	}
  
 +	// Set Medias before SetRemoteDescription: that call starts the transports, and
-+	// OnTrack reads c.Medias in getMediaCodec, which panics if it finds no match.
++	// OnTrack reads c.Medias in getMediaCodec. A track that arrives before they are set
++	// finds no match and is dropped, leaving the producer without that track.
  	c.Medias = UnmarshalMedias(sd.MediaDescriptions)
  
 -	return nil
@@ -3123,7 +2719,7 @@ index bc2c4f8..e295cdc 100644
  // fakeFormatsInAnswer - fix pion bug with remote SDP parsing:
 diff --git a/pkg/webrtc/nest_gate_test.go b/pkg/webrtc/nest_gate_test.go
 new file mode 100644
-index 0000000..e26f358
+index 0000000..964354b
 --- /dev/null
 +++ b/pkg/webrtc/nest_gate_test.go
 @@ -0,0 +1,154 @@
@@ -3225,9 +2821,9 @@ index 0000000..e26f358
 +	require.NotEqual(t, firstH264PT(t, cam.pc.LocalDescription().SDP), sent.PayloadType,
 +		"answer must list another H264 first, or this doesn't test #2389")
 +
-+	conn.tracksMu.Lock()
++	conn.receiverMu.Lock()
 +	fed := append([]*core.Receiver(nil), conn.Receivers...)
-+	conn.tracksMu.Unlock()
++	conn.receiverMu.Unlock()
 +	require.Len(t, fed, 1) // OnTrack's
 +
 +	want := &core.Media{Kind: core.KindVideo, Direction: core.DirectionSendonly, Codecs: []*core.Codec{{Name: core.CodecH264}}}
@@ -3537,10 +3133,10 @@ index 0000000..b2a3ff3
 +}
 diff --git a/pkg/webrtc/nest_reorder_test.go b/pkg/webrtc/nest_reorder_test.go
 new file mode 100644
-index 0000000..147421d
+index 0000000..58b616d
 --- /dev/null
 +++ b/pkg/webrtc/nest_reorder_test.go
-@@ -0,0 +1,453 @@
+@@ -0,0 +1,455 @@
 +package webrtc
 +
 +import (
@@ -3727,13 +3323,15 @@ index 0000000..147421d
 +	require.Equal(t, []uint16{101, 102}, nestPacketSeqs(res.packets))
 +	require.False(t, res.gapExpired)
 +
-+	// Only 100ms has elapsed for the second gap, so it must NOT expire.
-+	res = r.push(nestTestPacket(105), now.Add(250*time.Millisecond))
++	// 320ms is past the FIRST gap's window (opened at 10ms, so it ends at 310ms) but only
++	// 170ms into the second gap's, so the second gap must NOT expire. Pushing any earlier
++	// would pass even if the timer were not reset when the first gap closed.
++	res = r.push(nestTestPacket(105), now.Add(320*time.Millisecond))
 +	require.Empty(t, res.packets)
 +	require.False(t, res.gapExpired)
 +
 +	// Repair it within its own 300ms window.
-+	res = r.push(nestTestPacket(103), now.Add(300*time.Millisecond))
++	res = r.push(nestTestPacket(103), now.Add(400*time.Millisecond))
 +	require.Equal(t, []uint16{103, 104, 105}, nestPacketSeqs(res.packets))
 +	require.False(t, res.gapExpired)
 +}
@@ -3995,22 +3593,10 @@ index 0000000..147421d
 +	require.Equal(t, []uint16{seq}, nestPacketSeqs(res.packets))
 +}
 diff --git a/pkg/webrtc/producer.go b/pkg/webrtc/producer.go
-index 32e958e..d7ff336 100644
+index 8bbdb14..76d83c8 100644
 --- a/pkg/webrtc/producer.go
 +++ b/pkg/webrtc/producer.go
-@@ -8,6 +8,11 @@ import (
- func (c *Conn) GetTrack(media *core.Media, codec *core.Codec) (*core.Receiver, error) {
- 	core.Assert(media.Direction == core.DirectionRecvonly)
- 
-+	// OnTrack calls this from one goroutine per remote track, and the streams layer from
-+	// its own; unlocked, two calls could both miss below and one append would be lost.
-+	c.tracksMu.Lock()
-+	defer c.tracksMu.Unlock()
-+
- 	for _, track := range c.Receivers {
- 		if track.Codec == codec {
- 			return track, nil
-@@ -47,3 +52,21 @@ func (c *Conn) Start() error {
+@@ -98,3 +98,21 @@ func (c *Conn) Start() error {
  	c.closed.Wait()
  	return nil
  }
@@ -4020,9 +3606,9 @@ index 32e958e..d7ff336 100644
 +// still be appending in GetTrack, so take a snapshot under the lock. The closes run
 +// outside it, so none of them can block while holding it.
 +func (c *Conn) Stop() error {
-+	c.tracksMu.Lock()
++	c.receiverMu.Lock()
 +	receivers := append([]*core.Receiver(nil), c.Receivers...)
-+	c.tracksMu.Unlock()
++	c.receiverMu.Unlock()
 +
 +	for _, receiver := range receivers {
 +		receiver.Close()
@@ -4034,10 +3620,10 @@ index 32e958e..d7ff336 100644
 +}
 diff --git a/pkg/webrtc/race_test.go b/pkg/webrtc/race_test.go
 new file mode 100644
-index 0000000..ad997db
+index 0000000..a1af02e
 --- /dev/null
 +++ b/pkg/webrtc/race_test.go
-@@ -0,0 +1,357 @@
+@@ -0,0 +1,362 @@
 +package webrtc
 +
 +import (
@@ -4317,8 +3903,8 @@ index 0000000..ad997db
 +	conn.Mode = core.ModeActiveProducer
 +	t.Cleanup(func() { _ = conn.Close() })
 +
-+	media := &core.Media{Kind: core.KindVideo, Direction: core.DirectionRecvonly}
-+
++	// A new media per call: GetTrack reuses a compatible receiver on the same media
++	// (#2480), so a shared media would collapse every call into one receiver.
 +	const perWorker = 50
 +	var wg sync.WaitGroup
 +	for w := 0; w < 2; w++ {
@@ -4326,6 +3912,7 @@ index 0000000..ad997db
 +		go func() {
 +			defer wg.Done()
 +			for i := 0; i < perWorker; i++ {
++				media := &core.Media{Kind: core.KindVideo, Direction: core.DirectionRecvonly}
 +				_, _ = conn.GetTrack(media, &core.Codec{Name: core.CodecH264})
 +			}
 +		}()
@@ -4343,17 +3930,21 @@ index 0000000..ad997db
 +	conn := NewConn(pc)
 +	conn.Mode = core.ModeActiveProducer
 +
-+	media := &core.Media{Kind: core.KindVideo, Direction: core.DirectionRecvonly}
-+	_, _ = conn.GetTrack(media, &core.Codec{Name: core.CodecH264})
++	// A new media per call, so every GetTrack appends: GetTrack reuses a compatible
++	// receiver on the same media (#2480), and a reused one would never race Stop.
++	newMedia := func() *core.Media {
++		return &core.Media{Kind: core.KindVideo, Direction: core.DirectionRecvonly}
++	}
++	_, _ = conn.GetTrack(newMedia(), &core.Codec{Name: core.CodecH264})
 +
 +	started := make(chan struct{})
 +	done := make(chan struct{})
 +	go func() {
 +		defer close(done)
-+		_, _ = conn.GetTrack(media, &core.Codec{Name: core.CodecH264})
++		_, _ = conn.GetTrack(newMedia(), &core.Codec{Name: core.CodecH264})
 +		close(started)
 +		for i := 0; i < 2000; i++ {
-+			_, _ = conn.GetTrack(media, &core.Codec{Name: core.CodecH264})
++			_, _ = conn.GetTrack(newMedia(), &core.Codec{Name: core.CodecH264})
 +		}
 +	}()
 +
@@ -4424,3 +4015,164 @@ index 0000000..5dd0b93
 +	require.NoError(t, err)
 +	require.True(t, strings.Contains(string(b), `"bytes_recv":1234`), string(b))
 +}
+diff --git a/pkg/h264/rtp_fua_test.go b/pkg/h264/rtp_fua_test.go
+new file mode 100644
+index 0000000..0ed75eb
+--- /dev/null
++++ b/pkg/h264/rtp_fua_test.go
+@@ -0,0 +1,143 @@
++package h264
++
++import (
++	"testing"
++
++	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/pion/rtp"
++	"github.com/stretchr/testify/require"
++)
++
++func testDepay() (core.HandlerFunc, *[][]byte) {
++	got := &[][]byte{}
++	handler := RTPDepay(
++		&core.Codec{Name: core.CodecH264},
++		func(packet *rtp.Packet) {
++			payload := append([]byte(nil), packet.Payload...)
++			*got = append(*got, payload)
++		},
++	)
++	return handler, got
++}
++func TestRTPDepayRestartsOnNewFUAStart(t *testing.T) {
++	handler, got := testDepay()
++	// A complete NAL has already been accumulated in this access unit, but the
++	// RTP marker is false, so it has not yet been emitted downstream.
++	handler(&rtp.Packet{
++		Header: rtp.Header{
++			SequenceNumber: 100,
++			Marker:         false,
++		},
++		Payload: []byte{0x41, 0x11, 0x22},
++	})
++	require.Empty(t, *got)
++	// Start a fragmented IDR in the same access unit, but never finish it.
++	handler(&rtp.Packet{
++		Header: rtp.Header{SequenceNumber: 101},
++		Payload: []byte{
++			0x7c,        // FU-A, NRI=3
++			0x80 | 0x05, // start, IDR
++			0xaa,
++		},
++	})
++	// A new FU-A start means the previous access unit was abandoned. This must
++	// discard both the unfinished FU-A and the complete NAL already in buf.
++	handler(&rtp.Packet{
++		Header: rtp.Header{SequenceNumber: 102},
++		Payload: []byte{
++			0x7c,
++			0x80 | 0x05,
++			0xbb,
++		},
++	})
++	// Finish the replacement IDR.
++	handler(&rtp.Packet{
++		Header: rtp.Header{
++			SequenceNumber: 103,
++			Marker:         true,
++		},
++		Payload: []byte{
++			0x7c,
++			0x40 | 0x05, // end, IDR
++			0xcc,
++		},
++	})
++	require.Len(t, *got, 1)
++	// AVCC: length=3, NAL header=0x65, then only the replacement FU payload.
++	// The earlier standalone NAL (0x41 0x11 0x22) must not survive.
++	require.Equal(t,
++		[]byte{0x00, 0x00, 0x00, 0x03, 0x65, 0xbb, 0xcc},
++		(*got)[0],
++	)
++}
++func TestRTPDepayDropsOrphanFUAFragmentsAfterSync(t *testing.T) {
++	handler, got := testDepay()
++	// Establish normal synchronized operation with a complete P-frame.
++	handler(&rtp.Packet{
++		Header: rtp.Header{
++			SequenceNumber: 100,
++			Marker:         true,
++		},
++		Payload: []byte{0x41, 0x11, 0x22},
++	})
++	require.Len(t, *got, 1)
++	// Middle fragment with no FU-A start.
++	handler(&rtp.Packet{
++		Header:  rtp.Header{SequenceNumber: 101},
++		Payload: []byte{0x7c, 0x05, 0xaa},
++	})
++	// End fragment still has no valid start.
++	handler(&rtp.Packet{
++		Header: rtp.Header{
++			SequenceNumber: 102,
++			Marker:         true,
++		},
++		Payload: []byte{0x7c, 0x40 | 0x05, 0xbb},
++	})
++	// No corrupt synthetic IDR should have been emitted.
++	require.Len(t, *got, 1)
++}
++func TestRTPDepayAbandonsFragmentOnStandaloneNAL(t *testing.T) {
++	handler, got := testDepay()
++	// Begin a fragmented IDR.
++	handler(&rtp.Packet{
++		Header:  rtp.Header{SequenceNumber: 100},
++		Payload: []byte{0x7c, 0x80 | 0x05, 0xaa},
++	})
++	// Instead of an FU-A continuation, a standalone P-frame arrives.
++	// The stale fragmented state must be discarded.
++	handler(&rtp.Packet{
++		Header: rtp.Header{
++			SequenceNumber: 101,
++			Marker:         true,
++		},
++		Payload: []byte{0x41, 0x33, 0x44},
++	})
++	require.Len(t, *got, 1)
++	require.Equal(t,
++		[]byte{0x00, 0x00, 0x00, 0x03, 0x41, 0x33, 0x44},
++		(*got)[0],
++	)
++}
++func TestRTPDepayDropsOrphanEndAfterStandaloneNAL(t *testing.T) {
++	handler, got := testDepay()
++	handler(&rtp.Packet{
++		Header:  rtp.Header{SequenceNumber: 100},
++		Payload: []byte{0x7c, 0x80 | 0x05, 0xaa},
++	})
++	handler(&rtp.Packet{
++		Header: rtp.Header{
++			SequenceNumber: 101,
++			Marker:         true,
++		},
++		Payload: []byte{0x41, 0x33, 0x44},
++	})
++	handler(&rtp.Packet{
++		Header: rtp.Header{
++			SequenceNumber: 102,
++			Marker:         true,
++		},
++		Payload: []byte{0x7c, 0x40 | 0x05, 0xbb},
++	})
++	require.Len(t, *got, 1)
++}
+diff --git a/go.mod b/go.mod
+index 47af1bd..7aa9e42 100644
+--- a/go.mod
++++ b/go.mod
+@@ -20,6 +20,7 @@ require (
+ 	github.com/rs/zerolog v1.35.1
+ 	github.com/sigurn/crc16 v0.0.0-20240131213347-83fcde1e29d1
+ 	github.com/sigurn/crc8 v0.0.0-20220107193325-2243fe600f9f
++	github.com/stretchr/testify v1.12.1
+ 	github.com/tadglines/go-pkgs v0.0.0-20210623144937-b983b20f54f9
+ 	go.yaml.in/yaml/v3 v3.0.6
+ 	golang.org/x/crypto v0.60.0

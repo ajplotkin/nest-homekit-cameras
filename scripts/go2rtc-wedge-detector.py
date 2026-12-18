@@ -9,21 +9,24 @@ NOTHING. Downstream, the HKSV prebuffer's ring reader starved and was stall-kill
 the fallback direct dial starved too, and every recording was lost with
 `closeRecordingStream reason=6`. Restarting go2rtc cleared it instantly.
 
-Root cause is upstream, in go2rtc's producer-reconnect path (present in stock 1.9.14): when a
-receiver fails to match a media/codec on re-dial it is skipped SILENTLY
+Root cause is upstream, in go2rtc's producer-reconnect path (present in stock 1.9.14, 1.10.0
+and 1.11.0, tracked upstream as go2rtc #2692; line numbers are 1.9.14's): when a receiver
+fails to match a media/codec on re-dial it is skipped SILENTLY
 (`internal/streams/producer.go` :210-213 and :215-218 — two bare `continue`s), and the
 following `conn.Stop()` closes the old receivers, which severs every consumer attached to
 them (`pkg/core/connection.go:70-75` -> `pkg/core/node.go:61-72`). `RemoveChild` never nils
-the child's parent pointer (`node.go:50-59`), so a severed sender reports a destroyed
-receiver id as its `parent` forever. That is directly observable and was observed here.
+the child's parent pointer (`node.go:50-59`; :54-64 in 1.11.0), so a severed sender reports
+a destroyed receiver id as its `parent` forever.
+That is directly observable and was observed here.
 
 This runs OUTSIDE go2rtc deliberately: no patched binary, and the worst it can do is restart
 a container.
 
 CHOOSING THE SIGNAL -- three counters look plausible and two are traps
 ---------------------------------------------------------------------
-* Consumer `bytes_send` on an RTSP consumer counts FAILED writes only -- the increment sits
-  in the error branch (`pkg/rtsp/consumer.go:87-93`). It is not a delivery counter at all.
+* Consumer `bytes_send` on an RTSP consumer counts FAILED writes only before go2rtc v1.10.0
+  -- the increment sat in the error branch (`pkg/rtsp/consumer.go:87-93` in 1.9.14; go2rtc
+  #2388). There it is not a delivery counter at all, so this script never reads it.
 * The `preload` consumer's `bytes_send` is not liveness either. Observed here: preload frozen
   with its sender parented to receiver id 22 while the producer's live receivers were
   285/286/287 -- the preload had been severed by an earlier reconnect while RTSP delivery was

@@ -16,6 +16,9 @@
 #   4. The plugin patches run BEFORE go2rtc.yaml is regenerated, so a patcher refusal (an
 #      upgraded install whose patch files changed) stops the installer before go2rtc moves to
 #      keys the unpatched plugin does not use.
+#   5. --rebuild reaches the build step: it clones the pinned tag, compiles in golang:1.27
+#      and builds FROM the upstream release, and the documented overrides for an older tag
+#      move the tag, the base image and the image name.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL="${1:-$HERE/../install.sh}"
@@ -117,6 +120,26 @@ WEDGE_UNIT="$T/armed.service" run_install "$T/out3"; rc=$?
 check "exits 0 (got $rc)" '[ "$rc" = 0 ]'
 check "--arm kept on ExecStart" 'grep "^ExecStart=.*wedge-detector" "$T/out3" | grep -q -- " --arm\$"'
 check "says it kept --arm" 'grep -qi "kept --arm" "$T/out3"'
+
+echo "--rebuild with the default image: the build uses the pinned tag, Go image and base image"
+SUDO_USER=someone-else WEDGE_UNIT="$T/none.service" WEDGE_LOGROTATE="$T/logrotate.d/nest-wedge" PATH="$T/bin:$PATH" \
+  bash "$INSTALL" --dry-run --rebuild --hb-config "$T/hb/config.json" --homebridge-dir "$T/hb" \
+  --snaps-dir "$T/snaps" --go2rtc-dir "$T/fresh/go2rtc" --scripts-dir "$T/scripts" >"$T/out6" 2>&1; rc=$?
+check "exits 0 (got $rc)" '[ "$rc" = 0 ]'
+check "clones the pinned fork tag" 'grep -q "clone --quiet --branch .nestfix-1.11.0-1." "$T/out6"'
+check "compiles in golang:1.27" 'grep -q "golang:1.27 sh -c" "$T/out6"'
+check "builds FROM alexxit/go2rtc:1.11.0" 'grep "printf .FROM" "$T/out6" | grep -q "alexxit/go2rtc:1.11.0"'
+check "tags the image go2rtc-nestfix:1.11.0" 'grep -q "build -t .go2rtc-nestfix:1.11.0." "$T/out6"'
+
+echo "--rebuild of an older tag with the overrides install.sh documents"
+SUDO_USER=someone-else WEDGE_UNIT="$T/none.service" WEDGE_LOGROTATE="$T/logrotate.d/nest-wedge" PATH="$T/bin:$PATH" \
+  FORK_BRANCH=nestfix-1.9.14-22 BASE_IMAGE=alexxit/go2rtc:1.9.14 GO2RTC_IMAGE=go2rtc-nestfix:1.9.14 \
+  bash "$INSTALL" --dry-run --rebuild --hb-config "$T/hb/config.json" --homebridge-dir "$T/hb" \
+  --snaps-dir "$T/snaps" --go2rtc-dir "$T/fresh/go2rtc" --scripts-dir "$T/scripts" >"$T/out7" 2>&1; rc=$?
+check "exits 0 (got $rc)" '[ "$rc" = 0 ]'
+check "builds FROM alexxit/go2rtc:1.9.14" 'grep "printf .FROM" "$T/out7" | grep -q "alexxit/go2rtc:1.9.14"'
+check "tags the image go2rtc-nestfix:1.9.14" 'grep -q "build -t .go2rtc-nestfix:1.9.14." "$T/out7"'
+check "clones the older tag" 'grep -q "clone --quiet --branch .nestfix-1.9.14-22." "$T/out7"'
 
 echo
 if [ "$fails" -gt 0 ]; then echo "FAILED: $fails check(s)"; echo "--- last output ($T/out1) ---"; tail -40 "$T/out1"; exit 1; fi

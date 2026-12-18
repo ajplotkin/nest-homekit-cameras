@@ -274,7 +274,7 @@ else
           printf "      Right commit, but built from a tree with uncommitted changes. Rebuild from a\n"
           printf "      clean checkout of the tag ('./install.sh --rebuild' does this).%s\n" "$OFF"
         elif [ "$G_BASE" != "$G_REV" ]; then
-          printf "      Built from a modified tree, e.g. v1.9.14 + patches/go2rtc-nest.patch. If that\n"
+          printf "      Built from a modified tree, e.g. upstream + patches/go2rtc-nest.patch. If that\n"
           printf "      was deliberate this result is expected: the check can only prove a build of\n"
           printf "      the fork tag. To make it provable, build from the tag ('./install.sh --rebuild').%s\n" "$OFF"
         else
@@ -416,9 +416,10 @@ echo
 # a watchdog fix lived on the Pi and in the patch but was never pushed to the fork, so the
 # tag and the patch described different code while everything else reported green.
 #
-# Compares only the files the patch touches. The tag's diff against v1.9.14 covers 125
-# files, but the rest is upstream dev churn (website, README, xiaomi/tutk/kasa) that this
-# patch deliberately does not carry.
+# Compares only the files the patch touches. The patch is cut against the upstream release
+# named by install.sh's BASE_IMAGE (alexxit/go2rtc:1.11.0 -> v1.11.0). The tag's diff
+# against that release also holds NEST-HOMEKIT-SNAPSHOTS.md, a pointer to this repo, which
+# the patch does not carry.
 if [ "$DEEP" = "1" ] && ! command -v gh >/dev/null 2>&1; then
   echo "Repo go2rtc patch vs fork tag"
   printf "  %-34s %sskipped%s: needs the GitHub CLI (gh) to fetch the fork tag's diff\n" "go2rtc-nest.patch" "$YEL" "$OFF"
@@ -431,7 +432,10 @@ if [ "$DEEP" = "1" ] && command -v gh >/dev/null 2>&1; then
   WANT_TAG="$(grep -m1 '^FORK_BRANCH=' "$REPO_DIR/install.sh" 2>/dev/null | sed 's/.*:-//; s/}.*//')"
   if [ -f "$G2P" ] && [ -n "$WANT_TAG" ]; then
     TAGDIFF="$WORK/tagdiff.patch"
-    if gh api "repos/ajplotkin/go2rtc/compare/v1.9.14...$WANT_TAG" \
+    BASE_TAG="v$(grep -m1 '^BASE_IMAGE=' "$REPO_DIR/install.sh" 2>/dev/null | sed 's/.*go2rtc://; s/}.*//')"
+    # AlexxIT: names the upstream repo, so the compare works whether or not the fork
+    # carries the release tag itself.
+    if gh api "repos/ajplotkin/go2rtc/compare/AlexxIT:$BASE_TAG...$WANT_TAG" \
          -H "Accept: application/vnd.github.v3.diff" > "$TAGDIFF" 2>/dev/null && [ -s "$TAGDIFF" ]; then
       # Per file: normalise to the hunk BODIES only. Index lines and hunk headers carry
       # blob SHAs and line offsets that legitimately differ between a rebased tag and a
@@ -450,11 +454,21 @@ if [ "$DEEP" = "1" ] && command -v gh >/dev/null 2>&1; then
         # body against a non-empty one is not.
         cmp -s "$WORK/g2p.body" "$WORK/tag.body" || MISMATCH="$MISMATCH $pf"
       done
-      if [ -z "$MISMATCH" ]; then
+      # The loop above only walks the patch's own files, so a file the tag changes and the
+      # patch leaves out would pass unseen. Compare the two file sets as well.
+      # NEST-HOMEKIT-SNAPSHOTS.md is the fork's pointer page; the patch leaves it out on purpose.
+      grep '^diff --git ' "$G2P" | sed 's|^diff --git a/.* b/||' | sort -u > "$WORK/g2p.files"
+      grep '^diff --git ' "$TAGDIFF" | sed 's|^diff --git a/.* b/||' \
+        | grep -vx 'NEST-HOMEKIT-SNAPSHOTS.md' | sort -u > "$WORK/tag.files"
+      ONLY_TAG="$(comm -13 "$WORK/g2p.files" "$WORK/tag.files")"
+      ONLY_PATCH="$(comm -23 "$WORK/g2p.files" "$WORK/tag.files")"
+      if [ -z "$MISMATCH" ] && [ -z "$ONLY_TAG" ] && [ -z "$ONLY_PATCH" ]; then
         printf "  %-34s %sall %s files match %s%s\n" "go2rtc-nest.patch" "$GRN" "$NCHECK" "$WANT_TAG" "$OFF"
       else
         printf "  %-34s %sDIFFERS from %s%s\n" "go2rtc-nest.patch" "$RED" "$WANT_TAG" "$OFF"
-        for m in $MISMATCH; do printf "      %s%s%s\n" "$DIM" "$m" "$OFF"; done
+        for m in $MISMATCH; do printf '%s\n' "$ONLY_PATCH" | grep -qxF "$m" && continue; printf "      %s%s (contents differ)%s\n" "$DIM" "$m" "$OFF"; done
+        for m in $ONLY_TAG; do printf "      %s%s (changed by the tag, missing from the patch)%s\n" "$DIM" "$m" "$OFF"; done
+        for m in $ONLY_PATCH; do printf "      %s%s (in the patch, not changed by the tag)%s\n" "$DIM" "$m" "$OFF"; done
         printf "      %sThe patch in this repo and the tag the guide builds describe different\n" "$DIM"
         printf "      code. Anyone following the README gets something you are not running.%s\n" "$OFF"
         drift=$((drift + 1))

@@ -22,7 +22,7 @@
 
 services:
   go2rtc:
-    image: go2rtc-nestfix:1.9.14          # built from ajplotkin/go2rtc (see install.sh phase 1)
+    image: go2rtc-nestfix:1.11.0          # built from ajplotkin/go2rtc (see install.sh phase 1)
     container_name: go2rtc
     restart: unless-stopped
     network_mode: host                    # Nest WebRTC ICE + the localhost API/RTSP need host net
